@@ -1,0 +1,30 @@
+# Lista de inclusión: ni .env*, Git, SQL, pruebas ni artefactos locales entran al contexto.
+**
+!package.json
+!pnpm-lock.yaml
+!pnpm-workspace.yaml
+!next.config.ts
+!tsconfig.json
+!postcss.config.mjs
+!site.config.mjs
+!proxy.ts
+!app/
+!app/**
+!components/
+!components/**
+!hooks/
+!hooks/**
+!lib/
+!lib/**
+!stores/
+!stores/**
+!types/
+!types/**
+!public/
+!public/**
+!ai/
+!ai/assistant-instructions.md
+# También excluye posibles entornos privados anidados en el código permitido.
+**/.env*
+**/*.pem
+**/*.key

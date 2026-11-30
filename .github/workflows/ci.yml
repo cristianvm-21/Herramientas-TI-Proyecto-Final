@@ -1,0 +1,111 @@
+name: Validación continua
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  validate:
+    name: Lint, tipos, pruebas y Docker
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    env:
+      NEXT_TELEMETRY_DISABLED: "1"
+      # Las PR de forks también compilan sin secretos ni acceso al catálogo real.
+      NEXT_PUBLIC_SUPABASE_URL: ${{ vars.NEXT_PUBLIC_SUPABASE_URL || 'https://example.supabase.co' }}
+      NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY: ${{ vars.NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY || 'ci-publishable-placeholder' }}
+
+    steps:
+      - name: Obtener código
+        uses: actions/checkout@v6
+
+      - name: Configurar Node.js y pnpm
+        uses: pnpm/setup@v1
+        with:
+          version: 11.2.2
+          runtime: node@24
+          install: false
+          cache: true
+
+      - name: Instalar dependencias
+        run: pnpm install --frozen-lockfile
+
+      - name: Ejecutar lint
+        run: pnpm lint
+
+      - name: Generar tipos de rutas y comprobar TypeScript
+        run: |
+          pnpm exec next typegen
+          pnpm run typecheck
+
+      - name: Habilitar extracción de texto de PDF en las pruebas
+        run: sudo apt-get update && sudo apt-get install -y poppler-utils
+
+      - name: Ejecutar pruebas
+        run: pnpm test
+
+      - name: Generar build de producción
+        run: pnpm build
+
+      - name: Construir imagen Docker sin publicar
+        run: |
+          docker build --tag tech-store:ci \
+            --build-arg NEXT_PUBLIC_SUPABASE_URL \
+            --build-arg NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY .
+
+      - name: Verificar archivos y usuario de la imagen
+        run: |
+          docker run --rm tech-store:ci node -e '
+            const fs = require("node:fs");
+            for (const file of ["server.js", ".next/static", "public", "ai/assistant-instructions.md"]) {
+              if (!fs.existsSync(file)) throw new Error("Falta " + file);
+            }
+            if (process.getuid() === 0) throw new Error("El servidor no debe usar root");
+            if (fs.readdirSync(".").some(f => f.startsWith(".env")) || fs.existsSync("supabase")) {
+              throw new Error("La imagen contiene archivos locales excluidos");
+            }
+          '
+
+      - name: Arrancar y comprobar el servidor Docker
+        run: |
+          docker run --detach --name tech-store-ci \
+            --publish 127.0.0.1:3100:3000 \
+            --env NEXT_PUBLIC_SUPABASE_URL \
+            --env NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY tech-store:ci
+          node --input-type=module <<'JS'
+          import assert from 'node:assert/strict';
+          import { setTimeout } from 'node:timers/promises';
+          const base = 'http://127.0.0.1:3100';
+          let ready = false;
+          for (let attempt = 0; attempt < 30; attempt++) {
+            try {
+              const response = await fetch(base, { signal: AbortSignal.timeout(10000) });
+              if (response.ok && (await response.text()).includes('Tech Store')) {
+                ready = true;
+                break;
+              }
+            } catch { /* El servidor puede seguir arrancando. */ }
+            await setTimeout(1000);
+          }
+          assert.ok(ready, 'La página inicial no está disponible');
+          const response = await fetch(`${base}/api/assistant`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', Origin: base },
+            body: JSON.stringify({ messages: [{ role: 'user', content: 'Mis pedidos' }] }),
+          });
+          assert.equal(response.status, 200);
+          assert.ok((await response.json()).message.includes('iniciar sesión'));
+          JS
+
+      - name: Detener contenedor de prueba
+        if: always()
+        run: docker rm --force tech-store-ci 2>/dev/null || true
